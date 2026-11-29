@@ -1,29 +1,3 @@
-
-// ── Дизайн ауыстыру (глитч анимациямен) ──
-let currentTheme = localStorage.getItem('theme') || 'purple';
-if (currentTheme === 'blue') document.documentElement.classList.add('theme-blue');
-
-function toggleTheme() {
-    const overlay = document.getElementById('glitchOverlay');
-    if (!overlay) return;
-    overlay.classList.add('active');
-    setTimeout(() => {
-        if (currentTheme === 'purple') {
-            currentTheme = 'blue';
-            document.documentElement.classList.add('theme-blue');
-        } else {
-            currentTheme = 'purple';
-            document.documentElement.classList.remove('theme-blue');
-        }
-        localStorage.setItem('theme', currentTheme);
-        renderTabs();
-        renderStudents();
-    }, 300);
-    setTimeout(() => {
-        overlay.classList.remove('active');
-    }, 650);
-}
-
 const firebaseConfig = {
   apiKey: "AIzaSyDjgsWQSosY9WxM3Fgmp0Ay-mLQKQc-s-I",
   authDomain: "juz-zhuirik.firebaseapp.com",
@@ -38,6 +12,22 @@ const firebaseConfig = {
 const CLOUDINARY_CLOUD = 'dhfilz9qo';
 const CLOUDINARY_PRESET = 'juz_zhuirik';
 
+function optimizedPhotoUrl(value, width) {
+    try {
+        const url = new URL(value);
+        const prefix = `/${CLOUDINARY_CLOUD}/image/upload/`;
+        if (url.protocol === 'https:' && url.hostname === 'res.cloudinary.com' && url.pathname.startsWith(prefix)) {
+            const resource = url.pathname.slice(prefix.length);
+            // Preserve signed URLs and existing transformations.
+            if (!url.search && /^v\d+\//.test(resource)) {
+                url.pathname = `${prefix}f_auto,q_auto,c_limit,w_${width}/${resource}`;
+                return url.href;
+            }
+        }
+    } catch (e) {}
+    return value;
+}
+
 async function uploadToCloudinary(file) {
     const formData = new FormData();
     formData.append('file', file);
@@ -51,55 +41,58 @@ async function uploadToCloudinary(file) {
     return data.secure_url;
 }
 
-firebase.initializeApp(firebaseConfig);
-const db = firebase.database();
-const auth = firebase.auth();
+let db = null;
+let auth = null;
+let newsRef = null;
+let onlineCount = 0;
 
-// ── Онлайн қатысушылар саны ──
-const presenceRef = db.ref('/presence');
-const connectedRef = db.ref('.info/connected');
-let myPresenceRef = null;
+function startPresence() {
+    // ── Онлайн қатысушылар саны ──
+    const presenceRef = db.ref('/presence');
+    const connectedRef = db.ref('.info/connected');
+    let myPresenceRef = null;
+    let heartbeat = null;
 
-connectedRef.on('value', snap => {
-    if (snap.val() === true) {
-        myPresenceRef = presenceRef.push();
-        myPresenceRef.onDisconnect().remove();
-        myPresenceRef.set({ ts: Date.now() });
+    connectedRef.on('value', snap => {
+        clearInterval(heartbeat);
+        if (snap.val() === true) {
+            myPresenceRef = presenceRef.push();
+            myPresenceRef.onDisconnect().remove();
+            myPresenceRef.set({ ts: Date.now() });
 
-        // Жүректің соғуы — әр 1 сағат сайын уақытты жаңарту
-        setInterval(() => {
-            if (myPresenceRef) myPresenceRef.set({ ts: Date.now() });
-        }, 3600000);
-    }
-});
+            // Жүректің соғуы — әр 1 сағат сайын уақытты жаңарту
+            heartbeat = setInterval(() => {
+                if (myPresenceRef) myPresenceRef.set({ ts: Date.now() });
+            }, 3600000);
+        }
+    });
 
-// 2 сағаттан ескі жазбаларды өшіру
-setInterval(() => {
-    presenceRef.get().then(snap => {
-        if (!snap.exists()) return;
+    // 2 сағаттан ескі жазбаларды өшіру
+    setInterval(() => {
+        presenceRef.get().then(snap => {
+            if (!snap.exists()) return;
+            const now = Date.now();
+            snap.forEach(child => {
+                const data = child.val();
+                if (data && data.ts && (now - data.ts) > 7200000) {
+                    child.ref.remove();
+                }
+            });
+        });
+    }, 3600000);
+
+    presenceRef.on('value', snap => {
         const now = Date.now();
+        let count = 0;
         snap.forEach(child => {
             const data = child.val();
-            if (data && data.ts && (now - data.ts) > 7200000) {
-                child.ref.remove();
-            }
+            if (data && data.ts && (now - data.ts) < 7200000) count++;
         });
+        onlineCount = count;
+        const el = document.getElementById('onlineCount');
+        if (el) el.textContent = onlineCount;
     });
-}, 3600000);
-
-presenceRef.on('value', snap => {
-    const now = Date.now();
-    let count = 0;
-    snap.forEach(child => {
-        const data = child.val();
-        if (data && data.ts && (now - data.ts) < 7200000) count++;
-    });
-    onlineCount = count;
-    const el = document.getElementById('onlineCount');
-    if (el) el.textContent = onlineCount;
-});
-
-let onlineCount = 0;
+}
 
 const SECTIONS = [
     { title: "І бөлім: Білім сапасы (әр тоқсан + жылдық)", criteria: [
@@ -252,64 +245,121 @@ function persistPendingFixes() {
 }
 
 let isAdmin = false, students = [], classes = [], nextId = 1, activeTab = "school";
-let updatingScore = false;
-
-auth.onAuthStateChanged(user => {
-    isAdmin = !!user;
-    document.getElementById("adminPanel").classList.toggle("hidden", !isAdmin);
-    document.getElementById("loginBtn").classList.toggle("hidden", isAdmin);
-    document.getElementById("logoutBtn").classList.toggle("hidden", !isAdmin);
-    persistPendingFixes();
-    renderTabs(); renderStudents();
-});
-
-// Деректерді бөлек тыңдау — presence өзгерсе қайта рендер болмайды
 let dataLoaded = false;
+let dataLoadFailed = false;
+let dataRequest = null;
+let firebaseConnection = null;
+
+function setDataStatus(message, retry = false) {
+    document.getElementById('dataStatusText').textContent = message;
+    document.getElementById('retryDataBtn').hidden = !retry;
+}
+
+function withTimeout(promise, milliseconds = 12000) {
+    let timer;
+    return Promise.race([
+        promise,
+        new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error('Connection timeout')), milliseconds);
+        })
+    ]).finally(() => clearTimeout(timer));
+}
+
+function restoreCachedData() {
+    try {
+        const cachedStudents = JSON.parse(localStorage.getItem('cache_students'));
+        const cachedClasses = JSON.parse(localStorage.getItem('cache_classes'));
+        if (!Array.isArray(cachedStudents) || !Array.isArray(cachedClasses) ||
+            !cachedStudents.every(s => s && s.id != null && typeof s.name === 'string' && typeof s.class === 'string') ||
+            !cachedClasses.every(c => typeof c === 'string')) return;
+        students = cachedStudents;
+        students.forEach(normalizeScores);
+        classes = cachedClasses.sort(classSortCompare);
+        dataLoaded = true;
+        setDataStatus('Сақталған рейтинг көрсетілуде. Деректер жаңартылуда…');
+    } catch (e) { /* Storage can be unavailable or contain an outdated cache. */ }
+}
+
+function loadFirebaseScript(component) {
+    if (window.firebase && (component === 'app' || typeof firebase[component] === 'function')) {
+        return Promise.resolve();
+    }
+    const script = document.createElement('script');
+    script.src = `https://www.gstatic.com/firebasejs/9.23.0/firebase-${component}-compat.js`;
+    script.async = true;
+    return withTimeout(new Promise((resolve, reject) => {
+        script.onload = resolve;
+        script.onerror = () => reject(new Error('Firebase SDK unavailable'));
+        document.head.appendChild(script);
+    })).catch(error => {
+        script.remove();
+        throw error;
+    });
+}
+
+function startFirebase() {
+    if (firebaseConnection) return firebaseConnection;
+    dataLoadFailed = false;
+    setDataStatus(dataLoaded ? 'Сақталған рейтинг көрсетілуде. Деректер жаңартылуда…' : 'Рейтинг жүктелуде…');
+    firebaseConnection = (async () => {
+        if (!db) {
+            await loadFirebaseScript('app');
+            await Promise.all([loadFirebaseScript('auth'), loadFirebaseScript('database')]);
+            if (!firebase.apps.length) firebase.initializeApp(firebaseConfig);
+            db = firebase.database();
+            auth = firebase.auth();
+            newsRef = db.ref('/news');
+            auth.onAuthStateChanged(user => {
+                const adminChanged = isAdmin !== !!user;
+                isAdmin = !!user;
+                document.getElementById('adminPanel').classList.toggle('hidden', !isAdmin);
+                document.getElementById('loginBtn').classList.toggle('hidden', isAdmin);
+                document.getElementById('logoutBtn').classList.toggle('hidden', !isAdmin);
+                persistPendingFixes();
+                if (adminChanged) { renderTabs(); renderStudents(); }
+            });
+            startPresence();
+        } else {
+            db.goOnline();
+        }
+        await loadData();
+    })().catch(error => {
+        console.warn('Ranking could not be loaded:', error);
+        dataLoadFailed = true;
+        setDataStatus(dataLoaded
+            ? 'Деректер жаңартылмады. Сақталған рейтинг көрсетілуде — деректер ескі болуы мүмкін.'
+            : 'Рейтингті жүктеу мүмкін болмады. Интернет байланысын тексеріңіз.', true);
+    }).finally(() => { firebaseConnection = null; });
+    return firebaseConnection;
+}
 
 function loadData() {
-    // Кэштен лезде көрсету — деректер жүктеліп жатқанда экран бос тұрмайды
-    try {
-        const cs = localStorage.getItem('cache_students');
-        const cc = localStorage.getItem('cache_classes');
-        if (cs && cc) {
-            students = JSON.parse(cs);
-            students.forEach(normalizeScores);
-            classes = JSON.parse(cc);
-            dataLoaded = true;
-            renderTabs();
-            renderStudents();
-        }
-    } catch(e) {}
-
-    // students пен classes-ты ПАРАЛЛЕЛЬ жүктейміз (бұрын кезекпен жүктелетін, 2 есе баяу еді)
-    Promise.all([
-        db.ref("/students").once("value"),
-        db.ref("/classes").once("value")
-    ]).then(([snap, snap2]) => {
-        const d = snap.val() || {};
-        students = Object.values(d);
+    if (dataRequest) return dataRequest;
+    dataRequest = withTimeout(Promise.all([
+        db.ref('/students').once('value'),
+        db.ref('/classes').once('value')
+    ])).then(([studentSnapshot, classSnapshot]) => {
+        students = Object.values(studentSnapshot.val() || {});
         students.forEach(st => {
             const fix = normalizeScores(st);
             if (fix) pendingFixes[st.id] = fix;
         });
         persistPendingFixes();
-        classes = (snap2.val() || []).slice().sort(classSortCompare);
+        classes = (classSnapshot.val() || []).slice().sort(classSortCompare);
         dataLoaded = true;
         try {
             localStorage.setItem('cache_students', JSON.stringify(students));
             localStorage.setItem('cache_classes', JSON.stringify(classes));
-        } catch(e) {}
+        } catch (e) {}
+        setDataStatus(`Деректер жаңартылды · ${new Date().toLocaleTimeString('kk-KZ', { hour: '2-digit', minute: '2-digit' })}`);
         renderTabs();
         renderStudents();
-    });
+    }).finally(() => { dataRequest = null; });
+    return dataRequest;
 }
-loadData();
-
-db.ref("/nextId").once("value", snap => {
-    nextId = snap.val() || 1;
-});
 
 function adminLogin() {
+    if (!auth) { startFirebase(); return; }
     document.getElementById("loginModal").classList.remove("hidden");
     setTimeout(() => document.getElementById("loginEmail").focus(), 100);
 }
@@ -329,7 +379,7 @@ function closeNewsModal() {
 }
 
 // ── Жаңалықтар жүйесі (Firebase) ──
-const newsRef = db.ref('/news');
+
 
 function renderNewsList(items) {
     const container = document.getElementById("newsChangelogList");
@@ -649,8 +699,10 @@ function renderTabs() {
     tabs.innerHTML = html;
     const sel = document.getElementById("newClass");
     if (sel) {
-        sel.innerHTML = `<option value="">— Сынып —</option>`;
-        classes.forEach(c => sel.innerHTML += `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`);
+        const selectedClass = sel.value;
+        sel.innerHTML = `<option value="">— Сынып —</option>` + classes.map(c =>
+            `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('');
+        sel.value = classes.includes(selectedClass) ? selectedClass : '';
     }
     const delBtn = document.getElementById("deleteClassBtn");
     if (delBtn) {
@@ -662,20 +714,47 @@ function renderTabs() {
         }
     }
 }
-function setTab(tab) { activeTab = tab; renderTabs(); renderStudents(); }
+let searchTimer;
+function scheduleSearch(event) {
+    clearTimeout(searchTimer);
+    if (event && event.isComposing) return;
+    searchTimer = setTimeout(renderStudents, 180);
+}
+
+function setTab(tab) {
+    clearTimeout(searchTimer);
+    activeTab = tab;
+    const search = document.getElementById('filterInput');
+    search.closest('.search-wrap').hidden = ['top', 'classes', 'stars'].includes(tab);
+    renderTabs();
+    renderStudents();
+}
+
+const updatedTimeFormat = new Intl.DateTimeFormat('kk-KZ', { hour: '2-digit', minute: '2-digit' });
+const updatedDateFormat = new Intl.DateTimeFormat('kk-KZ', { day: 'numeric', month: 'long' });
 
 function renderStudents() {
     if (activeTab === "top") { renderTopPage(); return; }
     if (activeTab === "classes") { renderClassRating(); return; }
-    if (activeTab === "stars") { loadStarPosts(); loadStarStudents(); renderStarsPage(); return; }
+    if (activeTab === "stars") {
+        renderStarsPage();
+        if (db) {
+            if (starsSubTab === 'posts') loadStarPosts();
+            else loadStarStudents();
+        }
+        return;
+    }
 
     const container = document.getElementById("studentList");
     const top3box = document.getElementById("top3");
-    const filterVal = (document.getElementById("filterInput")?.value || "").toLowerCase();
+    const filterVal = (document.getElementById("filterInput")?.value || "").trim().toLocaleLowerCase('kk-KZ');
 
-    let pool = activeTab === "school" ? students : students.filter(s => s.class === activeTab);
-    const filtered = [...pool].filter(s =>
-        s.name.toLowerCase().includes(filterVal) || s.class.toLowerCase().includes(filterVal)
+    const pool = activeTab === "school" ? students : students.filter(s => s.class === activeTab);
+    // Compute totals once, then share the ordering between search, places and podium.
+    const scores = new Map(pool.map(s => [s.id, totalScore(s)]));
+    const sortedPool = [...pool].sort((a, b) => scores.get(b.id) - scores.get(a.id));
+    const sortedFiltered = sortedPool.filter(s =>
+        s.name.toLocaleLowerCase('kk-KZ').includes(filterVal) || s.class.toLocaleLowerCase('kk-KZ').includes(filterVal)
     );
 
     const titleEl = document.getElementById("sectionTitle");
@@ -685,30 +764,30 @@ function renderStudents() {
         titleEl.innerHTML = `<i class="fa-solid fa-chart-column"></i> ${escapeHtml(activeTab)} сынып рейтингі`;
     }
 
-    if (filtered.length === 0) {
-        container.innerHTML = `<div class="no-results">Оқушылар табылмады <i class="fa-solid fa-magnifying-glass"></i></div>`;
+    if (sortedFiltered.length === 0) {
+        container.innerHTML = `<div class="no-results">${!dataLoaded ? 'Рейтинг деректері күтілуде…' : filterVal ? 'Оқушылар табылмады' : 'Оқушылар жоқ'}</div>`;
         top3box.innerHTML = ""; return;
     }
 
-    const sortedFiltered = [...filtered].sort((a, b) => totalScore(b) - totalScore(a));
-
     // ── ОРЫН ЕСЕПТЕУ: 6,6,7 (6,6,8 емес) ──
-    const sortedPool = [...pool].sort((a, b) => totalScore(b) - totalScore(a));
     const rankMap = {};
     sortedPool.forEach((s, idx) => {
-        if (idx > 0 && totalScore(s) === totalScore(sortedPool[idx - 1])) {
+        if (idx > 0 && scores.get(s.id) === scores.get(sortedPool[idx - 1].id)) {
             rankMap[s.id] = rankMap[sortedPool[idx - 1].id];
         } else {
             rankMap[s.id] = idx + 1;
         }
     });
 
-    container.innerHTML = "";
+    const today = new Date().toDateString();
+    const fragment = document.createDocumentFragment();
     sortedFiltered.forEach((s, idx) => {
         const card = document.createElement("div");
         card.className = "card";
-        card.style.animationDelay = `${idx * 0.05}s`;
-        const score = totalScore(s);
+        // Only the first few cards animate; the last student never waits seconds.
+        card.style.animation = idx < 6 ? `fadeUp 0.25s ease ${idx * 0.025}s both` : 'none';
+        card.dataset.studentId = s.id;
+        const score = scores.get(s.id);
         const scoreClass = score > 0 ? 'pos' : score < 0 ? 'neg' : '';
         const place = rankMap[s.id];
 
@@ -717,33 +796,12 @@ function renderStudents() {
         else if (place === 2) placeStyle = 'color:#C0C0C0;';
         else if (place === 3) placeStyle = 'color:#CD7F32;';
 
-        let criteriaHtml = '';
-        SECTIONS.forEach(sec => {
-            criteriaHtml += `<div class="section-label">${sec.title}</div>`;
-            sec.criteria.forEach(c => {
-                const val = s.scores?.[c.key] || 0;
-                const hint = c.score > 0 ? `+${c.score}` : `${c.score}`;
-                const valClass = val > 0 ? 'pos' : val < 0 ? 'neg' : '';
-                criteriaHtml += `
-                <div class="score-row">
-                    <span class="score-row-name">${c.key.split(': ')[1]} <span class="score-hint">(${hint})</span></span>
-                    <div class="score-controls">
-                        <span class="score-val ${valClass}" data-sid="${s.id}" data-key="${c.key}">${val}</span>
-                        ${isAdmin ? `
-                        <button class="btn-plus" onclick="updateScore(${s.id},'${c.key}',true)">+</button>
-                        <button class="btn-minus" onclick="updateScore(${s.id},'${c.key}',false)">−</button>
-                        ` : ''}
-                    </div>
-                </div>`;
-            });
-        });
-
         const lastUpdated = s.lastUpdated ? (() => {
             const d = new Date(s.lastUpdated);
-            const now = new Date();
-            const isToday = d.toDateString() === now.toDateString();
-            const time = d.toLocaleTimeString('kk-KZ', { hour: '2-digit', minute: '2-digit' });
-            const date = d.toLocaleDateString('kk-KZ', { day: 'numeric', month: 'long' });
+            if (Number.isNaN(d.getTime())) return null;
+            const isToday = d.toDateString() === today;
+            const time = updatedTimeFormat.format(d);
+            const date = updatedDateFormat.format(d);
             return isToday ? `Бүгін ${time}` : `${date} ${time}`;
         })() : null;
 
@@ -758,16 +816,16 @@ function renderStudents() {
                     <div class="card-score-badge ${scoreClass}" data-sid="${s.id}">${score} балл</div>
                 </div>
             </div>
-            <button class="toggle-btn" onclick="toggleCriteria(this)"><i class="fa-solid fa-clipboard-list"></i> Критерийлер</button>
-            <div class="criteria-body" style="display:none">${criteriaHtml}</div>
+            <button class="toggle-btn" onclick="toggleCriteria(this)" aria-expanded="false" aria-controls="criteria-${s.id}"><i class="fa-solid fa-clipboard-list"></i> Критерийлер</button>
+            <div class="criteria-body" id="criteria-${s.id}" style="display:none"></div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px">${isAdmin ? `<button class="btn-delete" onclick="deleteStudent(${s.id})"><i class="fa-solid fa-trash"></i> Өшіру</button><button class="btn-delete" style="color:var(--blue3);border-color:rgba(37,99,235,0.3);background:rgba(37,99,235,0.1)" onclick="editBaseScore(${s.id})"><i class="fa-solid fa-pen"></i> Бастапқы балл</button>` : ''}</div>
         `;
-        container.appendChild(card);
+        fragment.appendChild(card);
     });
+    container.replaceChildren(fragment);
 
-    const sortedByScore = [...pool].sort((a, b) => totalScore(b) - totalScore(a));
-    const withScore = sortedByScore.filter(s => totalScore(s) > 0);
-    const allEqual = sortedByScore.length > 0 && sortedByScore.every(s => totalScore(s) === totalScore(sortedByScore[0]));
+    const withScore = sortedPool.filter(s => scores.get(s.id) > 0);
+    const allEqual = sortedPool.length > 0 && scores.get(sortedPool[0].id) === scores.get(sortedPool[sortedPool.length - 1].id);
     renderTop3(withScore.slice(0, 3), allEqual);
 }
 
@@ -813,15 +871,20 @@ function renderClassRating() {
     document.getElementById("top3").innerHTML = "";
     const container = document.getElementById("studentList");
     if (classes.length === 0) { container.innerHTML = `<div class="no-results">Сыныптар жоқ</div>`; return; }
-    const sorted = [...classes].sort((a, b) => classTotal(b) - classTotal(a));
+    const totals = new Map(classes.map(cls => [cls, { score: 0, count: 0 }]));
+    students.forEach(s => {
+        const entry = totals.get(s.class);
+        if (entry) { entry.score += totalScore(s); entry.count++; }
+    });
+    const sorted = [...classes].sort((a, b) => totals.get(b).score - totals.get(a).score);
     const medals = MEDAL_ICONS;
     const borders = ["#FFD700","#C0C0C0","#CD7F32"];
     let html = '';
     sorted.forEach((cls, i) => {
-        const score = classTotal(cls);
+        const score = totals.get(cls).score;
         const medal = i < 3 ? medals[i] : '';
         const border = i < 3 ? borders[i] : 'var(--border)';
-        const cnt = students.filter(s => s.class === cls).length;
+        const cnt = totals.get(cls).count;
         html += `<div class="class-card" style="border-left:4px solid ${border};animation-delay:${i*0.07}s">
             <div class="class-card-header">
                 <div class="class-card-name">${medal} ${escapeHtml(cls)} сыныбы</div>
@@ -852,9 +915,40 @@ function renderTop3(top, allEqual) {
     box.innerHTML = html;
 }
 
+function renderCriteria(s) {
+    let criteriaHtml = '';
+    SECTIONS.forEach(sec => {
+        criteriaHtml += `<div class="section-label">${sec.title}</div>`;
+        sec.criteria.forEach(c => {
+            const val = s.scores?.[c.key] || 0;
+            const hint = c.score > 0 ? `+${c.score}` : `${c.score}`;
+            const valClass = val > 0 ? 'pos' : val < 0 ? 'neg' : '';
+            criteriaHtml += `
+            <div class="score-row">
+                <span class="score-row-name">${c.key.split(': ')[1]} <span class="score-hint">(${hint})</span></span>
+                <div class="score-controls">
+                    <span class="score-val ${valClass}" data-sid="${s.id}" data-key="${c.key}">${val}</span>
+                    ${isAdmin ? `
+                    <button class="btn-plus" onclick="updateScore(${s.id},'${c.key}',true)">+</button>
+                    <button class="btn-minus" onclick="updateScore(${s.id},'${c.key}',false)">−</button>
+                    ` : ''}
+                </div>
+            </div>`;
+        });
+    });
+
+    return criteriaHtml;
+}
+
 function toggleCriteria(btn) {
     const body = btn.nextElementSibling;
     const isOpen = body.style.display !== 'none';
+    if (!isOpen) {
+        const student = students.find(s => String(s.id) === btn.closest('.card').dataset.studentId);
+        if (!student) return;
+        body.innerHTML = renderCriteria(student);
+    }
+    btn.setAttribute('aria-expanded', String(!isOpen));
     body.style.display = isOpen ? 'none' : 'block';
     btn.innerHTML = isOpen ? '<i class="fa-solid fa-clipboard-list"></i> Критерийлер' : '<i class="fa-solid fa-chevron-up"></i> Жабу';
     btn.classList.toggle('open', !isOpen);
@@ -883,9 +977,12 @@ let starPostsLoaded = false;
 function loadStarPosts() {
     if (starPostsLoaded) return;
     starPostsLoaded = true;
-    db.ref("/starPosts").once("value", snap => {
+    withTimeout(db.ref('/starPosts').once('value')).then(snap => {
         starPosts = snap.val() ? Object.entries(snap.val()).map(([id, v]) => ({ id, ...v })) : [];
-        if (activeTab === "stars") renderStarsPage();
+        if (activeTab === 'stars' && starsSubTab === 'posts') renderStarsPage();
+    }).catch(() => {
+        starPostsLoaded = false;
+        setDataStatus('Жаңалықтарды жүктеу мүмкін болмады.', true);
     });
 }
 
@@ -917,9 +1014,12 @@ let starStudentsLoaded = false;
 function loadStarStudents() {
     if (starStudentsLoaded) return;
     starStudentsLoaded = true;
-    db.ref("/starStudents").once("value", snap => {
+    withTimeout(db.ref('/starStudents').once('value')).then(snap => {
         starStudents = snap.val() ? Object.entries(snap.val()).map(([id, v]) => ({ id, ...v })) : [];
-        if (activeTab === "stars") renderStarsPage();
+        if (activeTab === 'stars' && starsSubTab === 'students') renderStarsPage();
+    }).catch(() => {
+        starStudentsLoaded = false;
+        setDataStatus('Үздіктерді жүктеу мүмкін болмады.', true);
     });
 }
 
@@ -931,8 +1031,8 @@ function renderStarsPage() {
     // Екі вкладка: Жаңалықтар / Ай үздіктері
     const tabsHtml = `
     <div class="stars-tabs">
-        <button class="stars-tab-btn ${starsSubTab==='posts'?'active':''}" onclick="starsSubTab='posts';renderStarsPage()"><i class="fa-solid fa-newspaper"></i> Жаңалықтар</button>
-        <button class="stars-tab-btn ${starsSubTab==='students'?'active':''}" onclick="starsSubTab='students';renderStarsPage()"><i class="fa-solid fa-trophy"></i> Ай үздіктері</button>
+        <button class="stars-tab-btn ${starsSubTab==='posts'?'active':''}" onclick="starsSubTab='posts';renderStudents()"><i class="fa-solid fa-newspaper"></i> Жаңалықтар</button>
+        <button class="stars-tab-btn ${starsSubTab==='students'?'active':''}" onclick="starsSubTab='students';renderStudents()"><i class="fa-solid fa-trophy"></i> Ай үздіктері</button>
     </div>`;
 
     if (starsSubTab === 'posts') {
@@ -980,7 +1080,7 @@ function renderPostsTab(container, tabsHtml) {
             postsHtml += `
             <div class="post-card">
                 ${p.photo
-                    ? `<img src="${p.photo}" class="post-card-img" alt="">`
+                    ? `<img src="${escapeHtml(optimizedPhotoUrl(p.photo, 800))}" data-original-src="${escapeHtml(p.photo)}" class="post-card-img" alt="" loading="lazy" decoding="async" width="800" height="600">`
                     : (p.text ? '' : `<div class="post-card-img-placeholder"><i class="fa-solid fa-camera"></i></div>`)}
                 <div class="post-card-body">
                     ${p.text ? `<div class="post-card-text">${escapeHtml(p.text).replace(/\n/g, '<br>')}</div>` : ''}
@@ -1076,7 +1176,7 @@ function renderStudentsTab(container, tabsHtml) {
                 cardsHtml += `
                 <div class="star-card">
                     <div class="star-photo-wrap">
-                        ${s.photo ? `<img src="${s.photo}" class="star-photo" alt="${escapeHtml(s.name)}">` : `<div class="star-photo-placeholder"><i class="fa-solid fa-user"></i></div>`}
+                        ${s.photo ? `<img src="${escapeHtml(optimizedPhotoUrl(s.photo, 320))}" data-original-src="${escapeHtml(s.photo)}" class="star-photo" alt="${escapeHtml(s.name)}" loading="lazy" decoding="async" width="115" height="145">` : `<div class="star-photo-placeholder"><i class="fa-solid fa-user"></i></div>`}
                     </div>
                     <div class="star-award-badge">${escapeHtml(s.award || '')}</div>
                     <div class="star-name">${escapeHtml(s.name)}</div>
@@ -1240,3 +1340,19 @@ async function uploadStarPhoto(input, id) {
         textEl.innerHTML = origHtml;
     }
 }
+
+// Preserve photos when an account disallows an on-the-fly transformation.
+document.addEventListener('error', event => {
+    const image = event.target;
+    if (!(image instanceof HTMLImageElement) || !image.dataset.originalSrc) return;
+    const original = image.dataset.originalSrc;
+    delete image.dataset.originalSrc;
+    if (image.src !== new URL(original, document.baseURI).href) image.src = original;
+}, true);
+
+// Render from local cache before downloading the Firebase SDK.
+restoreCachedData();
+renderTabs();
+renderStudents();
+startFirebase();
+window.addEventListener('online', () => { if (dataLoadFailed) startFirebase(); });

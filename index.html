@@ -4,15 +4,12 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Жүзден жүйрік</title>
-    <link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css">
-    <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
-    <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js"></script>
-    <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-database-compat.js"></script>
-    <link rel="stylesheet" href="style.css?v=3">
+    <link rel="preconnect" href="https://www.gstatic.com" crossorigin>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css" media="print" onload="this.media='all'">
+    <link rel="stylesheet" href="style.css?v=5">
+    <script defer src="script.js?v=4"></script>
 </head>
 <body>
-    <div class="glitch-overlay" id="glitchOverlay"></div>
     <div class="bg-orbs">
         <div class="orb orb1"></div>
         <div class="orb orb2"></div>
@@ -29,7 +26,6 @@
                 </div>
             </div>
             <div class="header-btns">
-                <button class="theme-toggle" id="themeToggle" onclick="toggleTheme()" title="Дизайн ауыстыру"><span class="icon-purple"><i class="fa-solid fa-palette"></i></span><span class="icon-blue"><i class="fa-solid fa-palette"></i></span></button>
                 <button class="btn-login" id="loginBtn" onclick="adminLogin()">
                     <span><i class="fa-solid fa-right-to-bracket"></i></span> Кіру
                 </button>
@@ -86,8 +82,13 @@
         <div class="search-wrap">
             <div class="search-box">
                 <span class="search-icon"><i class="fa-solid fa-magnifying-glass"></i></span>
-                <input type="text" id="filterInput" placeholder="Оқушы немесе сынып іздеу..." oninput="renderStudents()" class="search-inp">
+                <input type="search" id="filterInput" placeholder="Оқушы немесе сынып іздеу..." aria-label="Оқушы немесе сынып іздеу" autocomplete="off" oninput="scheduleSearch(event)" oncompositionend="scheduleSearch(event)" class="search-inp">
             </div>
+        </div>
+
+        <div id="dataStatus" class="data-status" role="status" aria-live="polite">
+            <span id="dataStatusText">Рейтинг жүктелуде…</span>
+            <button id="retryDataBtn" class="btn-retry" onclick="startFirebase()" hidden>Қайталау</button>
         </div>
 
         <div class="section-header">
@@ -122,6 +123,6 @@
         </div>
     </div>
 
-    <script src="script.js?v=2"></script>
+    <noscript>Рейтингті көру үшін JavaScript қосыңыз.</noscript>
 </body>
 </html>
