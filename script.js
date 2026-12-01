@@ -107,21 +107,21 @@ const SECTIONS = [
         { key: "Үйірме: Бір үйірмеге қатысса", score: 5 },
     ]},
     { title: "ІІІ бөлім: Олимпиада, ғылыми жобаға қатысуы", criteria: [
-        { key: "Олимпиада: Халықаралық 1-орын", score: 150 },
-        { key: "Олимпиада: Халықаралық 2-орын", score: 140 },
-        { key: "Олимпиада: Халықаралық 3-орын", score: 130 },
-        { key: "Олимпиада: Халықаралық алғыс хат", score: 120 },
-        { key: "Олимпиада: Халықаралыққа барып орын алмаса", score: 110 },
-        { key: "Олимпиада: Республикалық 1-орын", score: 100 },
-        { key: "Олимпиада: Республикалық 2-орын", score: 90 },
-        { key: "Олимпиада: Республикалық 3-орын", score: 80 },
-        { key: "Олимпиада: Республикалық алғыс хат", score: 70 },
-        { key: "Олимпиада: Республикалыққа барып орын алмаса", score: 60 },
-        { key: "Олимпиада: Облыстық 1-орын", score: 50 },
-        { key: "Олимпиада: Облыстық 2-орын", score: 40 },
-        { key: "Олимпиада: Облыстық 3-орын", score: 30 },
-        { key: "Олимпиада: Облыстық алғыс хат", score: 20 },
-        { key: "Олимпиада: Облысқа барып орын алмаса", score: 10 },
+        { key: "Олимпиада: Халықаралық 1-орын", score: 150, previousScore: 20 },
+        { key: "Олимпиада: Халықаралық 2-орын", score: 140, previousScore: 19 },
+        { key: "Олимпиада: Халықаралық 3-орын", score: 130, previousScore: 18 },
+        { key: "Олимпиада: Халықаралық алғыс хат", score: 120, previousScore: 17 },
+        { key: "Олимпиада: Халықаралыққа барып орын алмаса", score: 110, previousScore: 15 },
+        { key: "Олимпиада: Республикалық 1-орын", score: 100, previousScore: 17 },
+        { key: "Олимпиада: Республикалық 2-орын", score: 90, previousScore: 16 },
+        { key: "Олимпиада: Республикалық 3-орын", score: 80, previousScore: 15 },
+        { key: "Олимпиада: Республикалық алғыс хат", score: 70, previousScore: 14 },
+        { key: "Олимпиада: Республикалыққа барып орын алмаса", score: 60, previousScore: 10 },
+        { key: "Олимпиада: Облыстық 1-орын", score: 50, previousScore: 14 },
+        { key: "Олимпиада: Облыстық 2-орын", score: 40, previousScore: 13 },
+        { key: "Олимпиада: Облыстық 3-орын", score: 30, previousScore: 12 },
+        { key: "Олимпиада: Облыстық алғыс хат", score: 20, previousScore: 11 },
+        { key: "Олимпиада: Облысқа барып орын алмаса", score: 10, previousScore: 5 },
     ]},
     { title: "ІV бөлім: Мектеп өміріндегі белсенділігі", criteria: [
         { key: "Белсенділік: Көшбасшы, ұйымдастырушы", score: 10 },
@@ -192,6 +192,45 @@ const SECTIONS = [
 
 const CRITERIA = {};
 SECTIONS.forEach(s => s.criteria.forEach(c => { CRITERIA[c.key] = c.score; }));
+
+const olympiadCriteria = new Map(SECTIONS.flatMap(section => section.criteria)
+    .filter(c => c.previousScore).map(c => [c.key, c]));
+
+// Each observed legacy balance represents one award, possibly adjusted since by new-score steps.
+function olympiadBalance(value, criterion) {
+    if (typeof value !== 'number') return value;
+    const adjustment = value - criterion.previousScore;
+    if (adjustment % criterion.score === 0) return Math.max(0, criterion.score + adjustment);
+    return Math.max(0, value);
+}
+
+const pendingOlympiadScores = new Map();
+function normalizeOlympiadScores(student, fromServer) {
+    for (const [key, value] of Object.entries(student.scores)) {
+        const criterion = olympiadCriteria.get(key);
+        if (!criterion) continue;
+        const balance = olympiadBalance(value, criterion);
+        if (balance === value) continue;
+        student.scores[key] = balance;
+        if (fromServer) pendingOlympiadScores.set(`/students/${student.id}/scores/${key}`, criterion);
+    }
+}
+
+function persistOlympiadScores() {
+    if (!isAdmin) return;
+    for (const [path, criterion] of pendingOlympiadScores) {
+        pendingOlympiadScores.delete(path);
+        db.ref(path).transaction(value => {
+            // Firebase can initially supply null before retrying against the server.
+            if (value === null) return null;
+            const balance = olympiadBalance(value, criterion);
+            return balance === value ? undefined : balance;
+        }, undefined, false).catch(() => {
+            pendingOlympiadScores.set(path, criterion);
+            setDataStatus('Олимпиада балдарын сақтау мүмкін болмады.', true);
+        });
+    }
+}
 
 // ── Пайдаланушы енгізген мәтінді HTML-ге қауіпсіз кірістіру ──
 function escapeHtml(str) {
@@ -273,7 +312,7 @@ function restoreCachedData() {
             !cachedStudents.every(s => s && s.id != null && typeof s.name === 'string' && typeof s.class === 'string') ||
             !cachedClasses.every(c => typeof c === 'string')) return;
         students = cachedStudents;
-        students.forEach(normalizeScores);
+        students.forEach(st => { normalizeScores(st); normalizeOlympiadScores(st, false); });
         classes = cachedClasses.sort(classSortCompare);
         dataLoaded = true;
         setDataStatus('Сақталған рейтинг көрсетілуде. Деректер жаңартылуда…');
@@ -316,6 +355,7 @@ function startFirebase() {
                 document.getElementById('loginBtn').classList.toggle('hidden', isAdmin);
                 document.getElementById('logoutBtn').classList.toggle('hidden', !isAdmin);
                 persistPendingFixes();
+                persistOlympiadScores();
                 if (adminChanged) { renderTabs(); renderStudents(); }
             });
             startPresence();
@@ -343,8 +383,10 @@ function loadData() {
         students.forEach(st => {
             const fix = normalizeScores(st);
             if (fix) pendingFixes[st.id] = fix;
+            normalizeOlympiadScores(st, true);
         });
         persistPendingFixes();
+        persistOlympiadScores();
         classes = (classSnapshot.val() || []).slice().sort(classSortCompare);
         dataLoaded = true;
         try {
@@ -645,13 +687,32 @@ function editBaseScore(id) {
 
     db.ref(`/students/${id}`).update({ baseScore: num, lastUpdated: Date.now() });
 }
-function updateScore(id, key, increment) {
+async function updateScore(id, key, increment) {
     if (!isAdmin) return;
     const student = students.find(s => s.id === id);
     if (!student) return;
     const current = student.scores?.[key] || 0;
     const delta = CRITERIA[key] || 0;
-    const newVal = increment ? current + delta : current - delta;
+    let newVal = increment ? current + delta : current - delta;
+    const criterion = olympiadCriteria.get(key);
+    if (criterion) {
+        try {
+            const result = await db.ref(`/students/${id}`).transaction(record => {
+                if (!record) return null;
+                const balance = olympiadBalance(record.scores?.[key] || 0, criterion);
+                record.scores ||= {};
+                record.scores[key] = increment ? balance + delta : Math.max(0, balance - delta);
+                record.lastUpdated = Date.now();
+                return record;
+            }, undefined, false);
+            const saved = result.snapshot.val();
+            if (!saved) return;
+            newVal = saved.scores[key];
+        } catch (error) {
+            setDataStatus('Балл сақталмады. Қайталап көріңіз.', true);
+            return;
+        }
+    }
 
     student.scores = student.scores || {};
     student.scores[key] = newVal;
@@ -671,7 +732,7 @@ function updateScore(id, key, increment) {
     }
 
     // Firebase-ке фонда жазамыз, экранды күттірмейміз
-    db.ref(`/students/${id}`).update({ [`scores/${key}`]: newVal, lastUpdated: Date.now() });
+    if (!criterion) db.ref(`/students/${id}`).update({ [`scores/${key}`]: newVal, lastUpdated: Date.now() });
 }
 
 function totalScore(s) {

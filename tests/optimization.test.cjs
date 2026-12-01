@@ -37,6 +37,17 @@ function installMock({ data, failReads, storage, denyStorage, delay }) {
                 resolve(value);
             }, state.delay));
         },
+        async transaction(apply) {
+            const parts = name.split('/').filter(Boolean);
+            const key = parts.pop();
+            const parent = parts.reduce((node, part) => node[part], state.data);
+            const value = apply(structuredClone(parent[key] ?? null));
+            if (value !== undefined) {
+                parent[key] = value;
+                state.writes.push({ name, value: structuredClone(value) });
+            }
+            return { committed: value !== undefined, snapshot: snap(structuredClone(parent[key])) };
+        },
         on(event, callback) {
             state.listeners[name] = value => callback(snap(value));
             queueMicrotask(() => callback(snap(name === '.info/connected' ? false : {})));
@@ -279,6 +290,32 @@ test('admin controls still edit scores, preserve class selection and sign out', 
     await page.locator('#logoutBtn').click();
     assert.equal(await page.locator('#adminPanel').isVisible(), false);
     assert.equal(await page.locator('.btn-plus').count(), 0);
+});
+
+test('legacy olympiad awards are ranked, migrated once, and can be removed and restored', async t => {
+    const key = 'Олимпиада: Республикалық алғыс хат';
+    const data = structuredClone(fixture);
+    data.students[1].scores[key] = 14;
+    data.students[2].scores[key] = 140;
+    const page = await open(t, { data });
+    await loaded(page);
+    const card = page.locator('.card[data-student-id="1"]');
+    assert.equal(await card.locator('.card-score-badge').textContent(), '95 балл');
+    assert.equal(await page.evaluate(k => window.__mock.data.students[1].scores[k], key), 14);
+    await page.evaluate(() => window.__mock.authChanged({ uid: 'admin' }));
+    await card.locator('.toggle-btn').click();
+    const row = card.locator('.score-row').filter({ has: page.locator(`[data-key="${key}"]`) });
+    assert.equal(await row.locator('.score-val').textContent(), '70');
+    assert.equal(await page.evaluate(k => window.__mock.data.students[1].scores[k], key), 70);
+    await page.evaluate(() => loadData());
+    await card.locator('.toggle-btn').click();
+    for (const [button, expected] of [['minus', 0], ['minus', 0], ['plus', 70]]) {
+        await row.locator(`.btn-${button}`).click();
+        assert.equal(await row.locator('.score-val').textContent(), String(expected));
+        assert.equal(await page.evaluate(k => window.__mock.data.students[1].scores[k], key), expected);
+    }
+    assert.equal(await page.evaluate(k => window.__mock.data.students[2].scores[k], key), 140);
+    assert.equal(await card.locator('.card-score-badge').textContent(), '95 балл');
 });
 
 test('stars request only the active subtab and use appropriately sized lazy photos', async t => {
